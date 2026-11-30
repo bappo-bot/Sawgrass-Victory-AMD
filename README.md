@@ -1,4 +1,4 @@
-# Sawgrass-RDNA2
+# Sawgrass-Victory-AMD
 
 An Xbox Series compatibility layer for Windows, forked from VIctory and tuned for AMD RDNA2 graphics cards. All results here were measured on one Radeon RX 6800.
 
