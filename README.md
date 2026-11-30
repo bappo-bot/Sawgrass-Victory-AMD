@@ -1,4 +1,4 @@
-# belo-remix
+# Belobug-remix
 
 A fork of the VIctory Xbox Series compatibility layer, tuned for AMD RDNA2 cards and measured on a Radeon RX 6800.
 
