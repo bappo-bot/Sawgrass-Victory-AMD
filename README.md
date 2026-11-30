@@ -2,7 +2,7 @@
 
 An Xbox Series compatibility layer for Windows, forked from VIctory and tuned for AMD RDNA2 graphics cards. All results here were measured on one Radeon RX 6800.
 
-It runs the Xbox Series build of Grand Theft Auto VI (GTA VI, Xbox build 1.0.2.1) on a Windows 11 PC. This repository holds source code only: no game files, keys, saves or shader caches. You need your own dump of a title you own.
+It is tested with one Xbox Series title (Xbox build 1.0.2.1) on a Windows 11 PC. This repository holds source code only: no game files, keys, saves or shader caches. You need your own dump of a title you own.
 
 **Goal:** 33 ms per frame (30 fps) in rendered frames, with no frame generation, first at 1080p output and now at 1440p output.
 
@@ -12,7 +12,7 @@ All results are self-reported from one PC. Nobody has reproduced them, and no sc
 
 Test PC: Radeon RX 6800 (16 GB), Ryzen 5 7600X (6 cores, 12 threads), 32 GB RAM, Windows 11.
 
-| Step with GTA VI | State on the test PC |
+| Step with the tested title | State on the test PC |
 | --- | --- |
 | Exe loads and runs | Yes |
 | First frame | Yes |
@@ -165,4 +165,4 @@ This fork stands on other people's work. Thank you to the authors of:
 
 GPL-3.0, the same as the trees this fork is built on. See [LICENSE](LICENSE).
 
-Fan-made and unofficial. Not affiliated with Rockstar Games, Take-Two Interactive or Microsoft.
+Fan-made and unofficial. Not affiliated with Microsoft or any game publisher.
