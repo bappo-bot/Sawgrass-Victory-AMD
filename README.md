@@ -68,7 +68,8 @@ Start-up, measured on 30 November with a warm cache:
 - All shaders come from the disk cache: 4,394 from the cache, 0 translated again.
 - About 4,000 host pipelines are still built in the first 45 seconds of every launch.
 - The world appears about 115 seconds after launch.
-- The first 40 seconds in the world are slower: 24 fps average with the base switches, 30.6 fps with all CPU switches.
+- The first 40 seconds in the world are slower. At 1440p output with render scale 0.5: 26.1 and 28.2 fps average with the base switches (two runs), 31.0 fps with `VICTORY_DSTORAGE_PRIORITY=-1` alone, 30.6 fps with the other CPU switches alone, 30.6 fps with all of them.
+- Every run still has one sample near 20 fps in that window (12 fps at worst with the base switches), and no switch shortens the wait before the world appears.
 
 ## What this fork adds
 
