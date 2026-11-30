@@ -710,6 +710,26 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
     let resource = usize::from_ne_bytes(pointer) as This;
     crate::resource::is_resource(resource).then_some(resource)
 }
+/// `VICTORY_UI_PROBE=1`: the planes of a present and the shapes of their
+/// first resources (`crate::uiprobe`).
+#[cfg(windows)]
+fn probe_planes(frame: u64, planes: u32, parameters: *const Plane) {
+    // SAFETY: the title passes `planes` plane descriptions, each listing
+    // `count` resources.
+    let first = (planes > 0)
+        .then(|| unsafe { parameters.as_ref() })
+        .flatten()
+        .filter(|plane| plane.count > 0 && !plane.resources.is_null())
+        .map(|plane| unsafe { *plane.resources })
+        .filter(|&resource| crate::resource::is_resource(resource));
+    let second = (planes > 1 && !parameters.is_null()).then(|| overlay_resource(parameters)).flatten();
+    crate::uiprobe::presented(
+        frame,
+        planes,
+        first.and_then(crate::resource::texture_kind),
+        second.and_then(crate::resource::texture_kind),
+    );
+}
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -953,6 +973,10 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    if crate::uiprobe::on() {
+        probe_planes(frame, planes, plane_parameters);
+    }
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]

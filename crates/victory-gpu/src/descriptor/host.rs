@@ -4355,6 +4355,244 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
     true
 }
 
+/// Whether a raw view that [`move_raw`] refuses is moved in the record its
+/// descriptor points at (`VICTORY_RAW_MOVE_AMD`; off by default), and how:
+/// 0 not, 1 the record alone, 2 the descriptor's last word with it
+/// ([`move_amd`]).
+fn move_amd_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_RAW_MOVE_AMD").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Since the last frame line: raw twins [`move_amd`] moved, and those its
+/// guard refused.
+pub(crate) static AMD_MOVES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Of a descriptor at `at` in a heap the card does not see, on the layout
+/// [`move_amd`] knows: where its record is, and its last word. `None` if
+/// the 32 bytes there are not such a descriptor (two addresses, the first
+/// as far past the descriptor as the second past the first, by whole
+/// descriptors).
+fn amd_entry(at: usize) -> Option<(usize, u64)> {
+    let mut held = [0u8; 32];
+    if !crate::host::read_into(at as *const u8, &mut held) {
+        return None;
+    }
+    let word = |i: usize| u64::from_le_bytes(held[8 * i..8 * i + 8].try_into().unwrap_or_default());
+    let (record, second) = (word(0) as usize, word(1) as usize);
+    let span = record.checked_sub(at)?;
+    (span >= 32 && span <= 1 << 28 && span.is_multiple_of(32) && second.checked_sub(record) == Some(span))
+        .then_some((record, word(3)))
+}
+
+/// The record at `record`: the address it shows, the bytes, and its word of
+/// flags. `None` if it cannot be read or its other 16 bytes are not zeros.
+fn amd_record(record: usize) -> Option<(u64, u32, u32)> {
+    let mut held = [0u8; 32];
+    if !crate::host::read_into(record as *const u8, &mut held) || held[16..] != [0u8; 16] {
+        return None;
+    }
+    let dword = |i: usize| u32::from_le_bytes(held[4 * i..4 * i + 4].try_into().unwrap_or_default());
+    Some((u64::from(dword(0)) | u64::from(dword(1)) << 32, dword(2), dword(3)))
+}
+
+/// Whether the 12 bytes of the record at `record` and the last word of the
+/// descriptor at `at` are private memory of the process, committed and
+/// read-write (Windows is asked once for a page, per thread: a thread's
+/// slots lie in a few).
+fn amd_writable(record: usize, at: usize) -> bool {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let known = |from: usize, len: usize| {
+        let page = from >> 12;
+        if (from + len - 1) >> 12 != page {
+            return false;
+        }
+        KNOWN.with_borrow_mut(|pages| {
+            if pages.contains(&page) {
+                return true;
+            }
+            let writable = crate::inplace::private_whole(from, len);
+            if writable {
+                if pages.len() >= 256 {
+                    pages.clear();
+                }
+                pages.push(page);
+            }
+            writable
+        })
+    };
+    known(record, 12) && known(at + 24, 8)
+}
+
+/// [`move_amd`], unchecked against the card: moves the raw view whose
+/// descriptor is at `at` if every byte it rests on is as it expects, and
+/// gives the record's word of flags; `None`, with nothing written, if not.
+/// `flags`: what that word must be (none: any).
+fn amd_move(at: usize, start: u64, bytes: u32, by: u32, flags: Option<u32>) -> Option<u32> {
+    if by == 0 || by >= 16 || by >= bytes || start >> 48 != 0 || !start.is_multiple_of(16) {
+        return None;
+    }
+    let (record, last) = amd_entry(at)?;
+    let (address, size, found) = amd_record(record)?;
+    // The descriptor's second part: all zeros for a raw view.
+    let mut second = [0u8; 32];
+    if !crate::host::read_into((2 * record - at) as *const u8, &mut second) || second != [0u8; 32] {
+        return None;
+    }
+    // (The last word of a view that begins on 16 bytes: a multiple of 32.)
+    if address != start || size != bytes || !last.is_multiple_of(32) || flags.is_some_and(|flags| flags != found) {
+        return None;
+    }
+    if !amd_writable(record, at) {
+        return None;
+    }
+    let with_last = move_amd_mode() == 2;
+    let (moved, left) = (start + u64::from(by), bytes - by);
+    let word = if with_last { last + 2 * u64::from(by) } else { last };
+    // SAFETY: 12 bytes of the record and (mode 2) 8 of the descriptor, both
+    // of the slot at `at`, which is this thread's own (the caller's), in a
+    // heap the card does not see; read just now, and writable.
+    unsafe {
+        (record as *mut u64).write_unaligned(moved);
+        ((record + 8) as *mut u32).write_unaligned(left);
+        if with_last {
+            ((at + 24) as *mut u64).write_unaligned(word);
+        }
+    }
+    (amd_record(record) == Some((moved, left, found)) && amd_entry(at) == Some((record, word))).then_some(found)
+}
+
+/// For [`move_amd`], once: whether this card's descriptors are what it
+/// takes them for, tried on a view of a buffer of our own in heaps of our
+/// own: the record's word of flags if so.
+///
+/// A raw view is made in a heap the card does not see and copied into one
+/// it does: that one must show the same record (address, bytes, flags).
+/// Then the view is moved on by 8 bytes ([`amd_move`]) and copied again:
+/// the heap the card sees must show the record moved. So what shaders load
+/// from the heap is the moved view, by what the driver's own copy puts
+/// there. Not run on the card: no shader reads through it here.
+fn amd_check() -> Option<u32> {
+    let host = host()?;
+    let (buffer, _) = host.shared_buffer(1 << 16)?;
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    let heap = |flags: D3D12_DESCRIPTOR_HEAP_FLAGS| -> Option<ID3D12DescriptorHeap> {
+        // SAFETY: plain heap creation.
+        unsafe { host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 8, Flags: flags, NodeMask: 0 }) }.ok()
+    };
+    let (beside, seen) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?, heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?);
+    // SAFETY: plain queries of live objects.
+    let (step, from, to, base) = unsafe {
+        (
+            host.device.GetDescriptorHandleIncrementSize(kind) as usize,
+            beside.GetCPUDescriptorHandleForHeapStart().ptr,
+            seen.GetCPUDescriptorHandleForHeapStart().ptr,
+            buffer.GetGPUVirtualAddress(),
+        )
+    };
+    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from + 3 * step };
+    let shown = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to + slot * step };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 8,
+                NumElements: 100,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    let (start, bytes) = (base + 32, 400u32);
+    // The record a slot of the heap the card sees shows: behind its
+    // descriptor, or the slot itself.
+    let record_of = |slot: usize| {
+        let at = shown(slot).ptr;
+        amd_entry(at).and_then(|(record, _)| amd_record(record)).or_else(|| amd_record(at))
+    };
+    let said = |what: &str| {
+        tracing::info!(
+            "raw views moved in the card's record (VICTORY_RAW_MOVE_AMD={}): {what}. The view asked for: address {start:#x}, {bytes} bytes, 32 into its buffer at {base:#x}; its descriptor now: {}; behind its first word: {}; a slot of a heap the card sees it was copied to as made: {}; and moved: {}",
+            move_amd_mode(),
+            probe_words(at.ptr).unwrap_or_else(|| "not read".into()),
+            amd_entry(at.ptr).and_then(|(record, _)| probe_words(record)).unwrap_or_else(|| "not read".into()),
+            probe_words(shown(0).ptr).unwrap_or_else(|| "not read".into()),
+            probe_words(shown(1).ptr).unwrap_or_else(|| "not read".into()),
+        );
+    };
+    // SAFETY (all three): a live buffer, and slots of heaps of our own.
+    unsafe {
+        host.device.CreateShaderResourceView(&buffer, Some(&desc), at);
+        host.device.CopyDescriptorsSimple(1, shown(0), at, kind);
+    }
+    let made = amd_entry(at.ptr).and_then(|(record, _)| amd_record(record));
+    let Some((_, _, flags)) = made.filter(|&(address, size, _)| address == start && size == bytes) else {
+        said("off, this card's descriptor is not laid out as it is known (twins that do not begin on 16 bytes go to mirrors with VICTORY_RAW_SKEW=1, or stay null)");
+        return None;
+    };
+    if record_of(0) != made {
+        said("off, the heap the card sees does not show the record as the heap beside it has it");
+        return None;
+    }
+    if amd_move(at.ptr, start, bytes, 8, None) != Some(flags) {
+        said("off, the guard refused a view of our own (its second part or last word is not as known, or the memory is not ours to write)");
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe { host.device.CopyDescriptorsSimple(1, shown(1), at, kind) };
+    if record_of(1) != Some((start + 8, bytes - 8, flags)) {
+        said("off, a moved view copied into the heap the card sees is not shown moved there");
+        return None;
+    }
+    said("on, a view of our own moved on by 8 bytes is shown so in a heap the card sees");
+    Some(flags)
+}
+
+/// `VICTORY_RAW_MOVE_AMD=1`: [`move_raw`] for a card whose descriptor, in a
+/// heap the card does not see, is not the view's address and size but
+/// points at them (an RX 6800, run f1: 32 of 32 views looked at with
+/// `VICTORY_RAW_PROBE`, in 30 slots). The 32 bytes at the handle are two
+/// addresses (of a record `n` descriptors on, and of a second part as far
+/// on again), an address that was the same for all 32 (views of one
+/// buffer), and a last word that was twice the view's address less
+/// 0x33C5C0000; the record is the view's address (48 bits), its bytes, a
+/// word of flags (0x31014fac), and zeros: the card's own buffer descriptor,
+/// as [`move_raw`] knows it where the handle points at it.
+///
+/// Moving the view on `by` bytes writes, in the slot at `at` and nowhere
+/// else: the record's address plus `by` (8 bytes) and its bytes less `by`
+/// (4 bytes). What the last word is for the 32 views do not say (they all
+/// begin on 16 bytes in one buffer: twice the place in something, or 32 a
+/// 16 bytes): it is left as it is, as `move_raw` leaves all but address and
+/// size. `VICTORY_RAW_MOVE_AMD=2` adds twice `by` to it as well (8 bytes),
+/// for a card on which views moved without it do not read right.
+///
+/// Only where all of this is so, byte for byte: the two addresses lie as
+/// said; the record holds `start`, `bytes`, the flags a raw view of our own
+/// had ([`amd_check`], which also saw a moved view arrive moved in a heap
+/// the card sees) and zeros; the second part is zeros; the last word is a
+/// multiple of 32; the bytes written are private memory, read-write; and
+/// they read back as written. Anything else: false, nothing written, and
+/// the caller does without (a mirror with `VICTORY_RAW_SKEW=1`, or a null
+/// view).
+fn move_amd(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
+    static CHECKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let Some(flags) = *CHECKED.get_or_init(amd_check) else {
+        return false;
+    };
+    let moved = amd_move(at.ptr, start, bytes, by, Some(flags)).is_some();
+    AMD_MOVES[usize::from(!moved)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    moved
+}
+
 /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
 /// view begins on 16 bytes); of a buffer of `width` bytes.
@@ -4474,8 +4712,11 @@ fn buffer_srv(
             };
             // (`VICTORY_RAW_SKEW=1`: where it cannot be moved, a raw view of
             // the buffer's bytes that many on, `crate::host::skew`.)
+            // (`VICTORY_RAW_MOVE_AMD=1`: or moved in the record its
+            // descriptor points at, where that is this card's way.)
             if by > 0
                 && !(movable(twin) && move_raw(twin, start, count.saturating_mul(4), by))
+                && !(move_amd_mode() != 0 && movable(twin) && move_amd(twin, start, count.saturating_mul(4), by))
                 && !(crate::host::skew::on() && crate::host::skew::twin(&shadow, twin, first, count, by))
             {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

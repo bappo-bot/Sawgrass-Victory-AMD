@@ -990,6 +990,14 @@ pub(crate) fn sync_line(frames: f64) {
             lost as f64 / frames
         );
     }
+    let [moved, refused] = [0, 1].map(|i| host::AMD_MOVES[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if moved + refused > 0 {
+        tracing::info!(
+            "raw twins that do not begin on 16 bytes, moved in the card's record (VICTORY_RAW_MOVE_AMD), per frame: {:.1} moved, {:.1} refused by the guard (those go to mirrors with VICTORY_RAW_SKEW=1, or stay null)",
+            moved as f64 / frames,
+            refused as f64 / frames
+        );
+    }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);

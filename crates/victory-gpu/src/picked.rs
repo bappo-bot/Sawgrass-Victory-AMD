@@ -112,6 +112,21 @@ pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> 
     }
 }
 
+/// As [`picks`], for `crate::host::skew`, which must not take a store for
+/// none: "yes" until the shader was looked at, whether or not this is on.
+pub(crate) fn may_pick(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> bool {
+    match known.load(Relaxed) {
+        NO => false,
+        UNKNOWN => {
+            if known.compare_exchange(UNKNOWN, ASKED, Relaxed, Relaxed).is_ok() {
+                ask(shader.clone());
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 fn ask(shader: Arc<crate::pipeline::Shader>) {
     use std::sync::mpsc::{Sender, channel};
     static ASKS: OnceLock<Mutex<Sender<Arc<crate::pipeline::Shader>>>> = OnceLock::new();

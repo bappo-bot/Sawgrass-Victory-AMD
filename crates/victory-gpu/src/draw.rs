@@ -2313,6 +2313,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            // (`VICTORY_RAW_SKEW=1`: what such a shader stores may lie under
+            // a mirror, and nothing says where.)
+            if t.stores && crate::host::skew::on() && crate::picked::may_pick(&stage.shader, &t.picks) {
+                list.skew_stores();
+            }
             mark_bind(&mut sample, BindPhase::Picked);
             let table_ns = sample.as_deref_mut().map(|sample| &mut sample.table_ns);
             let made = self.tables(list, &t.tables, compute, table_ns);

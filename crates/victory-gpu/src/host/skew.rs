@@ -28,16 +28,17 @@
 //! (`VICTORY_WC_NO_BACK`), and title memory in place. The copies are made
 //!
 //! - for a view a draw reads through a table (`crate::draw::readable`): in a
-//!   list of ours that runs just ahead of the draw's list, at every
-//!   submission of it (as the prelude brings textures to their states); and
-//!   again at the draw's place in its list if that list itself declared
-//!   shader writes to the buffer before the draw;
+//!   list of ours that runs ahead of the lists of the draw's submission, at
+//!   every submission ([`ahead`]: once for all its lists, and again just
+//!   ahead of the draw's list where a list before it in the submission
+//!   writes the range); and again at the draw's place in its list if that
+//!   list itself declared shader writes to the buffer before the draw;
 //! - for a view in a slot of the title's heap, which shaders pick by an
-//!   index they compute: ahead of the list that runs the frame's pass over
-//!   those views (all of them: that list's refreshes bring their buffers up
-//!   to date), and ahead of every other list that picks, those made since
-//!   and those whose buffer a list submitted since declared shader writes
-//!   to.
+//!   index they compute: in the same lists of ours, with the list that runs
+//!   the frame's pass over those views all of them (that list's refreshes
+//!   bring their buffers up to date), and with every other list that picks,
+//!   those made since and those whose buffer a list submitted since
+//!   declared shader writes to.
 //!
 //! shortcuts:
 //! - the twin of an unordered access view stays null (what a shader stored
@@ -291,6 +292,8 @@ pub(super) struct Uses {
     picks: Vec<(usize, bool)>,
     /// Buffers and mirrors the copies ahead of its submissions name.
     kept: Vec<ID3D12Resource>,
+    /// It runs a shader that may store through views it picks.
+    stores: bool,
 }
 
 /// A copy the card makes: the mirror, the buffer, the distance, the bytes of
@@ -327,7 +330,7 @@ impl HostList {
     /// `shadow`'s buffer through a table's view (`crate::draw::readable`,
     /// behind the range's refresh). If the view's raw twin is on a mirror,
     /// the range is copied there ahead of the list at every submission
-    /// ([`HostList::skew_ahead`]), and here, at the draw's place, if the
+    /// ([`ahead`]), and here, at the draw's place, if the
     /// recording declared shader writes over it since it was last copied.
     pub(crate) fn skew_read(&self, shadow: &Arc<Shadow>, address: u64, len: u64) {
         if shadow.offset_in(address).is_none() {
@@ -419,21 +422,165 @@ impl HostList {
         }
     }
 
-    /// At submission, the list's steps done: the list of ours that runs just
-    /// ahead of this one and brings up to date the ranges of mirrors it reads
-    /// (see the file). `None` if there is nothing to copy.
-    pub(super) fn skew_ahead(&self) -> Option<ID3D12CommandList> {
-        let mut copies: Vec<Due> = Vec::new();
+    /// This recording runs a shader that may store to buffers through views
+    /// it picks from the heap (`crate::picked::may_pick`): which, nothing
+    /// says, so what was copied for the lists of its submission is not taken
+    /// for good behind it ([`ahead`]).
+    pub(crate) fn skew_stores(&self) {
+        self.deferred().skew.stores = true;
+    }
+
+    /// Records `copies` in the list of ours this list keeps for them; the
+    /// recording holds their buffers until its reset.
+    fn skew_record(&self, host: &Host, copies: &[Due]) -> Option<ID3D12CommandList> {
+        if copies.is_empty() {
+            return None;
+        }
         {
+            // (Until the reset: a submission in the air may still run them.)
             let mut deferred = self.deferred();
-            let uses = &mut deferred.skew;
-            if uses.reads.is_empty() && uses.picks.is_empty() && uses.writes.is_empty() {
-                return None;
+            let kept = &mut deferred.skew.kept;
+            for buffer in copies.iter().flat_map(|c| [&c.0, &c.1]) {
+                if !kept.iter().any(|k| k.as_raw() == buffer.as_raw()) {
+                    kept.push(buffer.clone());
+                }
             }
-            let mut seen = std::collections::HashSet::new();
+        }
+        let mut held = self.skew_list.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            *held = take_prelude();
+        }
+        let Some((allocator, list)) = held.as_ref() else {
+            fail(format_args!("no host list to bring skewed mirrors up to date"));
+        };
+        // SAFETY: the list is not executing (it ran ahead of a submission of
+        // this list, and every one of those is waited for before the next);
+        // the recording holds the buffers until its reset.
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(allocator, None)?;
+                record(host, list, copies);
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a list that brings skewed mirrors up to date did not record ({e})"));
+        }
+        count(AHEAD, copies.len() as u64);
+        count(AHEAD_BYTES, copies.iter().map(|c| c.4 - c.3).sum());
+        count(AHEAD_LISTS, 1);
+        list.cast().ok()
+    }
+}
+
+/// Ranges in order, none touching another.
+type Ranges = Vec<(u64, u64)>;
+
+/// Whether `ranges` hold all of `[from, to)`.
+fn holds(ranges: &Ranges, from: u64, to: u64) -> bool {
+    ranges.iter().any(|&(a, e)| a <= from && to <= e)
+}
+
+/// `[from, to)` joins `ranges`.
+fn join(ranges: &mut Ranges, from: u64, to: u64) {
+    let (mut from, mut to) = (from, to);
+    ranges.retain(|&(a, e)| {
+        let touches = a <= to && from <= e;
+        if touches {
+            (from, to) = (from.min(a), to.max(e));
+        }
+        !touches
+    });
+    let at = ranges.partition_point(|r| r.0 < from);
+    ranges.insert(at, (from, to));
+}
+
+/// `[from, to)` leaves `ranges`.
+fn cut(ranges: &mut Ranges, from: u64, to: u64) {
+    let mut rest = Vec::with_capacity(ranges.len() + 1);
+    for &(a, e) in ranges.iter() {
+        if e <= from || a >= to {
+            rest.push((a, e));
+            continue;
+        }
+        if a < from {
+            rest.push((a, from));
+        }
+        if to < e {
+            rest.push((to, e));
+        }
+    }
+    *ranges = rest;
+}
+
+/// The copies of one list of ours, joined where they lie on or near one
+/// another in the same mirror (what lies between is the buffer's too: a
+/// mirror's bytes are never anything else).
+fn joined(mut copies: Vec<Due>) -> Vec<Due> {
+    /// The most bytes between two that are copied as one.
+    const NEAR: u64 = 4096;
+    copies.sort_by_key(|c| (c.0.as_raw() as usize, c.3));
+    let mut out: Vec<Due> = Vec::with_capacity(copies.len());
+    for copy in copies {
+        match out.last_mut() {
+            Some(last) if last.0.as_raw() == copy.0.as_raw() && copy.3 <= last.4 + NEAR => last.4 = last.4.max(copy.4),
+            _ => out.push(copy),
+        }
+    }
+    out
+}
+
+/// At submission, ahead of the steps of `runs` (the submission's lists in
+/// the order they run): the lists of ours that bring up to date the ranges
+/// of mirrors they read (see the file). One that runs ahead of them all, and
+/// for each of `runs` one that runs just ahead of it (`None` mostly).
+///
+/// A range is copied once for the submission, ahead of all its lists,
+/// unless a list of it that runs before the reader declared shader writes
+/// over the range, or may store through views it picks
+/// ([`HostList::skew_stores`]): then it is copied (again) just ahead of the
+/// reader. That is what the readers would find in the buffer itself:
+/// - a submission's refreshes are all done, and sent up, before the first
+///   of its lists runs, so between its lists only shaders change a host
+///   copy;
+/// - title memory in place is the title's to write at any time, and is read
+///   by the card when a list runs: the title does not write what lists it
+///   has submitted still read (the lists of one submission were all
+///   submitted before it was prepared).
+pub(super) fn ahead(runs: &[&HostList]) -> (Option<ID3D12CommandList>, Vec<Option<ID3D12CommandList>>) {
+    let mut lists: Vec<Option<ID3D12CommandList>> = runs.iter().map(|_| None).collect();
+    let Some(host) = host() else {
+        return (None, lists);
+    };
+    // By mirror: its buffer, and the ranges (of the buffer) it has as the
+    // lists so far leave the buffer.
+    let mut good: std::collections::HashMap<usize, (usize, Ranges)> = Default::default();
+    // What the lists so far declared shader writes to (buffer, from, to),
+    // and whether one of them may store through views it picks.
+    let mut wrote: Vec<(usize, u64, u64)> = Vec::new();
+    let mut stored = false;
+    let mut front: Vec<Due> = Vec::new();
+    for (run, list) in runs.iter().enumerate() {
+        let mut own: Vec<Due> = Vec::new();
+        {
+            let deferred = list.deferred();
+            let uses = &deferred.skew;
+            if uses.reads.is_empty() && uses.picks.is_empty() && uses.writes.is_empty() && !uses.stores {
+                continue;
+            }
+            let mut due = |copy: Due| {
+                let (mirror, parent) = (copy.0.as_raw() as usize, copy.1.as_raw() as usize);
+                let ranges = &mut good.entry(mirror).or_insert_with(|| (parent, Vec::new())).1;
+                if holds(ranges, copy.3, copy.4) {
+                    return;
+                }
+                join(ranges, copy.3, copy.4);
+                // Ahead of them all if no list before this one changed it.
+                let changed = stored || wrote.iter().any(|&(p, a, e)| p == parent && a < copy.4 && e > copy.3);
+                if changed { own.push(copy) } else { front.push(copy) }
+            };
             for (key, read) in &uses.reads {
-                seen.insert(*key);
-                copies.push((read.mirror.clone(), read.parent.clone(), read.by, key.1, key.2));
+                due((read.mirror.clone(), read.parent.clone(), read.by, key.1, key.2));
             }
             if !uses.picks.is_empty() && SLOTS_NOW.load(Ordering::Relaxed) != 0 {
                 let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,48 +601,31 @@ impl HostList {
                         continue;
                     };
                     slot.copied = now;
-                    if seen.insert((mirror.as_raw() as usize, slot.from, slot.to)) {
-                        copies.push((mirror, shadow.buffer.clone(), slot.by, slot.from, slot.to));
-                    }
+                    due((mirror, shadow.buffer.clone(), slot.by, slot.from, slot.to));
                 }
             }
-            // From this submission on the buffers its shaders write are
-            // other than their mirrors have them.
+            // Behind this list the buffers its shaders write are other than
+            // their mirrors have them.
             for shadow in &uses.writes {
                 shadow.skew_written();
             }
-            // (Until the reset: a submission in the air may still run them.)
-            uses.kept.extend(copies.iter().flat_map(|c| [c.0.clone(), c.1.clone()]));
+            for &(parent, from, to) in &uses.wrote {
+                wrote.push((parent, from, to));
+                for (p, ranges) in good.values_mut() {
+                    if *p == parent {
+                        cut(ranges, from, to);
+                    }
+                }
+            }
+            if uses.stores {
+                stored = true;
+                good.clear();
+            }
         }
-        if copies.is_empty() {
-            return None;
-        }
-        let host = host()?;
-        let mut held = self.skew_list.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_none() {
-            *held = take_prelude();
-        }
-        let Some((allocator, list)) = held.as_ref() else {
-            fail(format_args!("no host list to bring skewed mirrors up to date"));
-        };
-        // SAFETY: the list is not executing (it ran ahead of a submission of
-        // this list, and every one of those is waited for before the next);
-        // the recording holds the buffers until its reset.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
-                record(host, list, &copies);
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a list that brings skewed mirrors up to date did not record ({e})"));
-        }
-        count(AHEAD, copies.len() as u64);
-        count(AHEAD_BYTES, copies.iter().map(|c| c.4 - c.3).sum());
-        count(AHEAD_LISTS, 1);
-        list.cast().ok()
+        lists[run] = list.skew_record(host, &joined(own));
     }
+    let front = runs.first().and_then(|first| first.skew_record(host, &joined(front)));
+    (front, lists)
 }
 
 /// With the frame line: what the mirrors did per frame over `frames`, and

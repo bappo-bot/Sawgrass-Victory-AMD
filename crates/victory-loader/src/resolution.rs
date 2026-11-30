@@ -37,6 +37,28 @@
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//! - **Interface size.** +0x7b4e10 gives the sizes the settings stand for:
+//!   the output's (+0x204/+0x208), the render size, and the interface's,
+//!   which is the output's again unless `video/uiOverlay` (+0x1e8) is set:
+//!   then it is `video/uiResolution` (+0x1ec/+0x1f0; 3840x2160 in the
+//!   settings a Series X profile wrote, whatever the output). No other read of the
+//!   two was found (a search for both offsets side by side; other objects
+//!   use the same offsets, so that is not proof). Its callers: the device
+//!   parameters (+0x1e0fb30: the size to +0x134/+0x138, the flag to +0x13c),
+//!   the interface's render targets (+0x1dc3d50: one of 994x624, "minimap"
+//!   and two more names, then +0x5b94330 makes target 0x0d90a8d1 of the
+//!   interface's size, and +0x226cc30 makes it again), +0x1df8700 and
+//!   +0x56fea90. The title presents one plane on Series X (runs
+//!   bench-q0-1080-cap60 and bench-q1-1440-s50: no second plane seen), so
+//!   it puts that target into the picture itself; the interface came out
+//!   the same number of pixels wide at 1080p and 1440p output (a 2160p
+//!   interface in a smaller picture). How it gets there is not read from
+//!   the code. `VICTORY_UI_FIT=1` takes the two `cmovne` out of +0x7b4ec1,
+//!   so the interface's size is the output's, as with `uiOverlay` unset;
+//!   the settings are left as they are. `VICTORY_UI_PROBE=1` changes
+//!   nothing and says what the settings hold where the output size is
+//!   applied ([`OUTPUT`] becomes a call of ours that logs +0x1e0 to +0x220
+//!   and then does what the block did).
 
 use crate::frame_rate::Patched;
 
@@ -97,6 +119,17 @@ pub fn asked_upscaler() -> Option<u32> {
         eprintln!("VIctory: VICTORY_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)");
     }
     kind
+}
+
+/// `VICTORY_UI_FIT=1`: the interface is made for the output's size.
+pub fn asked_ui_fit() -> bool {
+    std::env::var("VICTORY_UI_FIT").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `VICTORY_UI_PROBE=1`: the settings are logged where the output size is
+/// applied (`victory-gpu`'s `uiprobe` logs the presents' planes).
+pub fn asked_ui_probe() -> bool {
+    std::env::var("VICTORY_UI_PROBE").is_ok_and(|v| v.trim() == "1")
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -186,6 +219,100 @@ pub const PICKER: Site = Site {
         0x28, 0xc3,
     ],
 };
+
+/// The end of +0x7b4e10: the interface's size is the settings'
+/// `uiResolution` (+0x1ec/+0x1f0) if `uiOverlay` (+0x1e8) is set, else the
+/// output's (`rdi` and `rsi` point at it).
+pub const UI_SIZE: Site = Site {
+    at: 0x7b4ec1,
+    what: "interface size picked",
+    bytes: &[
+        0x80, 0xbb, 0xe8, 0x01, 0x00, 0x00, 0x00, // cmp byte [rbx+1E8h], 0
+        0x48, 0x8d, 0x83, 0xec, 0x01, 0x00, 0x00, // lea rax, [rbx+1ECh]
+        0x48, 0x8d, 0x8b, 0xf0, 0x01, 0x00, 0x00, // lea rcx, [rbx+1F0h]
+        0x48, 0x0f, 0x45, 0xf8, 0x48, 0x0f, 0x45, 0xf1, // cmovne rdi, rax ; cmovne rsi, rcx
+        0x48, 0x8b, 0x8c, 0x24, 0xc0, 0x00, 0x00, 0x00, // mov rcx, [rsp+0C0h]
+        0x8b, 0x07, 0x89, 0x45, 0x00, 0x8b, 0x06, 0x89, 0x01, // mov eax, [rdi] ; mov [rbp], eax ; mov eax, [rsi] ; mov [rcx], eax
+    ],
+};
+
+/// Where the two `cmovne` are in [`UI_SIZE`].
+const UI_SIZE_PICK: std::ops::Range<usize> = 21..29;
+
+/// What goes at [`UI_SIZE`]: the two `cmovne` gone, so the output's size.
+pub fn ui_size_code() -> Vec<u8> {
+    let mut c = UI_SIZE.bytes.to_vec();
+    c[UI_SIZE_PICK].fill(0x90);
+    c
+}
+
+/// What goes at [`OUTPUT`] for the probe: `mov rcx, rsi ; mov rax, hook ;
+/// call rax ; jmp` to the block's end. `hook` does what the block did.
+pub fn probe_code(hook: usize) -> Vec<u8> {
+    let mut c = vec![0x48, 0x89, 0xf1, 0x48, 0xb8];
+    c.extend((hook as u64).to_le_bytes());
+    c.extend([0xff, 0xd0]);
+    let end = OUTPUT.bytes.len();
+    c.extend([0xeb, (end - (c.len() + 2)) as u8]);
+    c.resize(end, 0xcc);
+    c
+}
+
+/// The probe's: where the image is, and the output size asked for (width
+/// in the high half; 0 for none).
+#[cfg(windows)]
+static PROBE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static PROBE_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Called in place of [`OUTPUT`] with the title's settings (`rsi` there):
+/// logs them from +0x1e0 to +0x220, then does what the block did (with
+/// `VICTORY_OUTPUT`, what [`output_code`] does).
+///
+/// # Safety
+/// Called by the title at [`OUTPUT`] only, after [`apply_asked`].
+#[cfg(windows)]
+unsafe extern "win64" fn output_probe(settings: *mut u8) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static HITS: AtomicU32 = AtomicU32::new(0);
+    let base = PROBE_BASE.load(Ordering::Relaxed);
+    // SAFETY: the settings object the block read +0x204 and +0x208 of (its
+    // video settings end at +0x218); the title's screen size and the two
+    // functions the block called, in the mapped image.
+    unsafe {
+        let word = |at: usize| settings.add(at).cast::<u32>();
+        let words: Vec<String> = (0x1e0..0x220).step_by(4).map(|at| format!("{:x}", word(at).read_unaligned())).collect();
+        let screen = ((base + SCREEN_HEIGHT - 4) as *const u32, (base + SCREEN_HEIGHT) as *const u32);
+        let (screen_w, screen_h) = (screen.0.read(), screen.1.read());
+        tracing::info!(
+            hit = HITS.fetch_add(1, Ordering::Relaxed) + 1,
+            ui_overlay = settings.add(0x1e8).read(),
+            ui_resolution = %format_args!("{}x{}", word(0x1ec).read_unaligned(), word(0x1f0).read_unaligned()),
+            output = %format_args!("{}x{}", word(0x204).read_unaligned(), word(0x208).read_unaligned()),
+            screen = %format_args!("{screen_w}x{screen_h}"),
+            words = %words.join(" "),
+            "ui probe: the title's settings from +0x1e0 to +0x220 where it applies its output size (before VICTORY_OUTPUT's)"
+        );
+        let set: extern "win64" fn(u32, u32) = std::mem::transmute(base + SET_SCREEN_SIZE);
+        let height_changed: extern "win64" fn(u8) = std::mem::transmute(base + HEIGHT_CHANGED);
+        let asked = PROBE_OUTPUT.load(Ordering::Relaxed);
+        if asked != 0 {
+            let (w, h) = ((asked >> 32) as u32, asked as u32);
+            word(0x204).write_unaligned(w);
+            word(0x208).write_unaligned(h);
+            set(w, h);
+            if screen_h != h {
+                height_changed(1);
+            }
+        } else {
+            let (w, h) = (word(0x204).read_unaligned(), word(0x208).read_unaligned());
+            set(w, h);
+            if screen_w != w && screen_h != h {
+                height_changed(1);
+            }
+        }
+    }
+}
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
@@ -298,8 +425,22 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+    let output = asked_output();
+    let probe = asked_ui_probe();
+    if probe {
+        use std::sync::atomic::Ordering;
+        PROBE_BASE.store(base, Ordering::Relaxed);
+        PROBE_OUTPUT.store(output.map_or(0, |(w, h)| u64::from(w) << 32 | u64::from(h)), Ordering::Relaxed);
+        let value = output.map_or("probe, the settings' own size".into(), |(w, h)| format!("probe, {w}x{h}"));
+        asked.push((&OUTPUT, probe_code(output_probe as *const () as usize), value));
+    }
+    if asked_ui_fit() {
+        asked.push((&UI_SIZE, ui_size_code(), "the output's size".into()));
+    }
+    if let Some((w, h)) = output {
+        if !probe {
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+        }
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
@@ -319,7 +460,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         let offset = format!("{:#x}", site.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
-            Patched::Differs => tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the title's bytes there are not the ones expected (another build?)"),
+            Patched::Differs => {
+                // SAFETY: inside the image (`write` compared them).
+                let found = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
+                let found: String = found.iter().map(|b| format!("{b:02x}")).collect();
+                tracing::warn!(site = %offset, what = site.what, found, "resolution: not patched, the title's bytes there are not the ones expected (another build?)");
+            }
             Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
         }
         println!("resolution: {} ({value}) at title+{offset}: {done:?}", site.what);
@@ -403,6 +549,24 @@ mod tests {
         assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+    }
+
+    /// Only the two `cmovne` go; the probe's call fits the block and jumps
+    /// to its end.
+    #[test]
+    fn the_interface_codes() {
+        let b = UI_SIZE.bytes;
+        assert_eq!(b[UI_SIZE_PICK], [0x48, 0x0f, 0x45, 0xf8, 0x48, 0x0f, 0x45, 0xf1]);
+        let c = ui_size_code();
+        assert_eq!(c.len(), b.len());
+        assert!((0..b.len()).all(|i| if UI_SIZE_PICK.contains(&i) { c[i] == 0x90 } else { c[i] == b[i] }));
+        let p = probe_code(0x1122_3344_5566_7788);
+        assert_eq!(p.len(), OUTPUT.bytes.len());
+        assert_eq!(p[..5], [0x48, 0x89, 0xf1, 0x48, 0xb8]);
+        assert_eq!(p[5..13], 0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(p[13..16], [0xff, 0xd0, 0xeb]);
+        assert_eq!(17 + p[16] as usize, OUTPUT.bytes.len(), "jmp lands at the end");
+        assert!(p[17..].iter().all(|&x| x == 0xcc));
     }
 
     #[cfg(windows)]

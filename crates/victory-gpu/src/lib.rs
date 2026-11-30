@@ -119,6 +119,8 @@ pub mod titletime;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod uiprobe;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod texback;

@@ -6118,6 +6118,15 @@ impl Host {
         stage.next("submit: the lists' steps");
         let (mut deferred_ns, mut prelude_ns) = (0u64, 0u64);
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+        // (`VICTORY_RAW_SKEW`: the mirrors' copies, one list of ours ahead
+        // of all the submission's and, where a list of it writes what a
+        // later one reads through a mirror, one just ahead of that one.)
+        let (skew_front, mut skew_ahead) = if skew::on() { skew::ahead(runs) } else { (None, Vec::new()) };
+        if let Some(front) = skew_front {
+            #[cfg(feature = "diagnostics")]
+            marks.push((lists.len(), crate::copystat::Timed::Prelude));
+            lists.push(Some(front));
+        }
         for (_run, list) in runs.iter().enumerate() {
             let t0 = std::time::Instant::now();
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6129,11 +6138,9 @@ impl Host {
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
             }
-            // Behind the prelude and ahead of the list: the mirrors' copies
-            // read the buffers as every list before this one leaves them.
-            if skew::on()
-                && let Some(ahead) = list.skew_ahead()
-            {
+            // Behind the prelude and ahead of the list: these copies read
+            // the buffers as the lists before this one leave them.
+            if let Some(ahead) = skew_ahead.get_mut(_run).and_then(Option::take) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(ahead));
