@@ -6,6 +6,8 @@ It is tested with one Xbox Series title (Xbox build 1.0.2.1) on a Windows 11 PC.
 
 **Goal:** 33 ms per frame (30 fps) in rendered frames, with no frame generation, first at 1080p output and now at 1440p output.
 
+**In progress:** raising the render scale at 1440p output to 1.0 (a native 2560x1440 picture, no upscaling) at 33 ms per frame. Today's 1440p results use render scale 0.5, which renders 1280x720 and upscales.
+
 ## Status, 30 November 2026
 
 All results are self-reported from one PC. Nobody has reproduced them, and no screen recording is published yet.
